@@ -44,7 +44,7 @@
     "@wordpress/env": "12.3.0",
     "@wordpress/eslint-plugin": "^29.0.0",
     "@wordpress/scripts": "^37",
-    "playwright": "^1.65.2",
+    "playwright": "^1.66.0",
     "stylelint": "18.2.0",
     "stylelint-scss": "7.5.0"
   },
