@@ -91,9 +91,26 @@ function discover(baseURL) {
   const web = container(webService);
   const cli = container('cli');
   const db = container(dbService);
-  const dbBindings = Object.values(db.HostConfig.PortBindings ?? {}).flat();
-  requireThat(wrapper ? !dbBindings.length : dbBindings.every(binding => binding.HostPort === '0'),
-    'Expected the default wp-env DB mapping or an unpublished /blog DB');
+  const dbBindings = Object.entries(db.HostConfig.PortBindings ?? {}).flatMap(([target, bindings]) =>
+    (bindings ?? []).map(binding => ({ target, host: binding.HostIp, port: String(binding.HostPort ?? '') })));
+  const dbPorts = config.services[dbService].ports ?? [];
+  if (wrapper) {
+    requireThat(!dbPorts.length && !dbBindings.length, 'Expected an unpublished /blog DB');
+  } else {
+    const [published] = dbPorts;
+    const [binding] = dbBindings;
+    const port = String(published?.published ?? '');
+    const dynamic = port === '' || port === '0';
+    const assigned = (db.NetworkSettings.Ports?.['3306/tcp'] ?? [])
+      .some(current => current.HostPort === binding?.port);
+    // Docker can report an automatic Compose port as empty, zero, or already assigned.
+    requireThat(dbPorts.length === 1 && dbBindings.length === 1 &&
+      published.target === 3306 && published.protocol === 'tcp' && binding.target === '3306/tcp' &&
+      (published.host_ip ? binding.host === published.host_ip : ['', '0.0.0.0'].includes(binding.host)) &&
+      (dynamic ? ['', '0'].includes(binding.port) || (/^[1-9]\d*$/.test(binding.port) && assigned)
+        : /^[1-9]\d*$/.test(port) && binding.port === port),
+    'MySQL port binding does not match the verified wp-env Compose service');
+  }
   const dbVolume = db.Mounts.find(mount => mount.Destination === '/var/lib/mysql')?.Name;
   const webRoot = web.Mounts.find(mount => mount.Destination === root);
   requireThat(dbVolume && dbVolume.startsWith(`${config.name}_`) && webRoot &&
@@ -179,9 +196,13 @@ function discover(baseURL) {
     stripSlash(text(option(key))) === stripSlash(url.href), `WordPress ${key} does not match Playwright URL`);
   requireThat(text(option('active_plugins')).includes(`${basename(packageRoot)}/bluehost-wordpress-plugin.php`),
     'Bluehost is not active on the verified target');
-  const tables = query(`SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME`);
-  requireThat(tables.split('\n').every(name => name.startsWith(prefix)) && tables.split('\n').includes(`${prefix}options`),
-    'Database contains tables outside the verified prefix');
+  const tableInventory = () => {
+    const tables = query('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME');
+    requireThat(tables.split('\n').every(name => name.startsWith(prefix)) && tables.split('\n').includes(`${prefix}options`),
+      'Database contains tables outside the verified prefix');
+    return tables;
+  };
+  tableInventory();
   const identity = { endpoint, project: config.name, composeFile, baseURL: url.href, root, dbName, prefix,
     web: web.Id, cli: cli.Id, db: db.Id, dbVolume, fingerprints, configHash: digest(core) };
   if (extra) {
@@ -192,7 +213,7 @@ function discover(baseURL) {
   }
   const wp = args => command(wrapper || join(cwd, 'node_modules/.bin/wp-env'), wrapper ? args :
     ['run', 'cli', 'wp', '--quiet', ...args], { cwd });
-  return { identity, composeFile, inspect, docker, sql, query, option, text, wp, tables, pluginDir, url };
+  return { identity, composeFile, inspect, docker, sql, query, option, text, wp, tableInventory, pluginDir, url };
 }
 
 async function localEnvironment(baseURL, info, use) {
@@ -203,7 +224,7 @@ async function localEnvironment(baseURL, info, use) {
   const lock = join(state, '.help-center-playwright.lock');
   const token = randomUUID();
   const fd = openSync(lock, 'wx', 0o600);
-  let dir, dump, checksum;
+  let dir, dump, checksum, baselineTables;
   let marked = false;
   let webStopped = false;
   let recover = false;
@@ -255,6 +276,7 @@ async function localEnvironment(baseURL, info, use) {
     sameTarget();
     requireThat(!env.option(optionName), 'Another Help Center SQL lease is already present');
     await stopWeb();
+    baselineTables = env.tableInventory();
     dir = mkdtempSync(join(tmpdir(), 'hc-snapshot-'));
     dump = join(dir, 'wordpress.sql');
     const dumpFd = openSync(dump, 'wx', 0o600);
@@ -268,7 +290,6 @@ async function localEnvironment(baseURL, info, use) {
       `INSERT INTO ${lease} (option_name, option_value, autoload) VALUES ('${optionName}', '${token}', 'no')`]);
     marked = true;
     requireThat(env.text(env.option(optionName)) === token, 'Failed to confirm the WordPress SQL lease');
-    await startWeb();
     const login = process.env.WP_ADMIN_USERNAME || 'admin';
     const admin = env.query(`SELECT u.ID FROM ${id.prefix}users u JOIN ${id.prefix}usermeta m ON m.user_id=u.ID
       WHERE u.user_login=${sqlString(login)} AND m.meta_key='${id.prefix}capabilities'
@@ -300,6 +321,11 @@ async function localEnvironment(baseURL, info, use) {
       env.text(env.option('_transient_nfd_site_capabilities')).includes('"canAccessHelpCenter";b:1') &&
       Number(env.text(env.option('_transient_timeout_nfd_site_capabilities'))) > Date.now() / 1000;
     runSeed(`
+      // Quiesce browser-triggered WP-Cron while this case owns the DB. Core honors
+      // doing_cron within ten minutes; the snapshot restores the prior lock and queues.
+      $cronLock = sprintf('%.22F', microtime(true) + 5 * MINUTE_IN_SECONDS);
+      set_transient('doing_cron', $cronLock);
+      if (get_transient('doing_cron') !== $cronLock) exit(10);
       \\NewfoldLabs\\WP\\Module\\Onboarding\\LoginRedirect::disable_redirect();
       $redirectKey=\\NewfoldLabs\\WP\\Module\\Onboarding\\Data\\Options::get_option_name('redirect');
       if (get_option($redirectKey) !== '0') exit(6);
@@ -309,6 +335,7 @@ async function localEnvironment(baseURL, info, use) {
     `);
     requireThat(capabilityReady() && env.text(env.option('nfd_helpcenter_data')) === '[]',
       'Help Center seed was not stored in WordPress');
+    await startWeb();
     await use({
       history: () => JSON.parse(env.text(env.option('nfd_helpcenter_data'))),
       refreshAfterLogin: async () => {
@@ -327,9 +354,9 @@ async function localEnvironment(baseURL, info, use) {
       if (marked) {
         sameTarget();
         await stopWeb();
-        requireThat(env.text(env.option(optionName)) === token && digest(readFileSync(dump)) === checksum &&
-          env.tables === env.query(`SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME`),
-        'Cannot restore: lease, snapshot or table inventory changed');
+        requireThat(env.text(env.option(optionName)) === token, 'Cannot restore: SQL lease changed');
+        requireThat(digest(readFileSync(dump)) === checksum, 'Cannot restore: snapshot checksum changed');
+        requireThat(env.tableInventory() === baselineTables, 'Cannot restore: table inventory changed');
         const input = openSync(dump, 'r');
         try { env.sql('mariadb', [id.dbName], { input, timeout: 45_000 }); }
         finally { closeSync(input); }
