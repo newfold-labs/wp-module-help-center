@@ -41,7 +41,7 @@
     "regenerator-runtime": "0.14.1"
   },
   "devDependencies": {
-    "@wordpress/env": "12.3.0",
+    "@wordpress/env": "12.4.1",
     "@wordpress/eslint-plugin": "^29.0.0",
     "@wordpress/scripts": "^37",
     "playwright": "^1.66.0",
