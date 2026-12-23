@@ -30,7 +30,7 @@
     "@newfold/wp-module-runtime": "1.2.3",
     "@reduxjs/toolkit": "2.16.0",
     "@wordpress/api-fetch": "^8.3.0",
-    "@wordpress/data": "^11.3.0",
+    "@wordpress/data": "^11.4.1",
     "@wordpress/dom-ready": "5.4.1",
     "@wordpress/element": "^10.4.1",
     "@wordpress/i18n": "^7.1.0",
