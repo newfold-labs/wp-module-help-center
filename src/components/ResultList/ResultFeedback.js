@@ -14,19 +14,6 @@ const ResultFeedback = ({ postId, source }) => {
 	const noButtonRef = useRef(null);
 	const dispatch = useDispatch();
 
-	const postFeedback = async () => {
-		if (status === 'helpful' || status === 'notHelpful') {
-			InteractionAPIs.postFeedback(postId, status);
-			Analytics.sendEvent('help_feedback_submitted', {
-				label_key: 'type',
-				type: status === 'helpful' ? 'positive' : 'negative',
-				source,
-				post_id: postId,
-				page: window.location.href.toString(),
-			});
-		}
-	};
-
 	useEffect(() => {
 		setStatus('');
 		if (noButtonRef.current) {
@@ -38,8 +25,6 @@ const ResultFeedback = ({ postId, source }) => {
 	}, [postId]);
 
 	useEffect(() => {
-		postFeedback();
-
 		if (status === 'helpful' || status === 'notHelpful') {
 			setHasSubmitted(true);
 			setShowThanksMessage(true);
@@ -53,12 +38,23 @@ const ResultFeedback = ({ postId, source }) => {
 	}, [status]);
 
 	const handleFeedback = (feedback) => {
+		const helpful = feedback === 'helpful';
+		// The dislike screen unmounts this result before its effects can run.
+		InteractionAPIs.postFeedback(postId, feedback);
+		Analytics.sendEvent('help_feedback_submitted', {
+			label_key: 'type',
+			type: helpful ? 'positive' : 'negative',
+			source,
+			post_id: postId,
+			page: window.location.href.toString(),
+		});
+
 		if (feedback === 'notHelpful') {
 			dispatch(helpcenterActions.setDisliked(true));
 		}
 		dispatch(
 			helpcenterActions.setFeeback({
-				feedbackStatus: feedback === 'helpful' ? true : false,
+				feedbackStatus: helpful,
 				postId,
 			})
 		);
